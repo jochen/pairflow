@@ -90,10 +90,54 @@ class TelemetryConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ChangeConfig:
+    """Branch-per-change workflow (see `pairflow.change`).
+
+    A *change* is one unit of work on its own git branch in the live project
+    directory. Clients that must follow the workflow (every remote client; the
+    local stdio client only if `local_require_change`) can only mutate flows,
+    credentials, commit or deploy while they hold the active change.
+    """
+    base_branch: str = "main"
+    branch_prefix: str = "change/"
+    remote: str = "origin"
+    # How change_submit opens the merge/pull request: "glab", "gh" or "none".
+    mr_tool: str = "none"
+    # Where the change lock + credential snapshot live.
+    # Default: $XDG_STATE_HOME/pairflow (i.e. ~/.local/state/pairflow).
+    state_dir: Path | None = None
+    local_require_change: bool = False
+
+    @property
+    def effective_state_dir(self) -> Path:
+        if self.state_dir is not None:
+            return self.state_dir
+        xdg = os.environ.get("XDG_STATE_HOME")
+        base = Path(xdg) if xdg else Path.home() / ".local" / "state"
+        return base / "pairflow"
+
+
+@dataclass(frozen=True, slots=True)
+class HttpConfig:
+    """Streamable-HTTP transport (`pairflow --http`).
+
+    Every request needs a bearer token from `clients_file`; the token's client
+    name is the identity the change workflow uses. Anonymous access is never
+    offered.
+    """
+    host: str = "127.0.0.1"
+    port: int = 8770
+    path: str = "/mcp"
+    clients_file: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     node_red: NodeRedConfig
     brokers: dict[str, BrokerConfig] = field(default_factory=dict)
     telemetry: TelemetryConfig = field(default_factory=TelemetryConfig)
+    change: ChangeConfig = field(default_factory=ChangeConfig)
+    http: HttpConfig = field(default_factory=HttpConfig)
 
     def broker(self, name: str = "default") -> BrokerConfig:
         try:
@@ -177,4 +221,60 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
         ),
     )
 
-    return Config(node_red=nr, brokers=brokers, telemetry=telemetry)
+    ch_raw = raw.get("change") or {}
+    mr_tool = ch_raw.get("mr_tool", "none")
+    if mr_tool not in ("glab", "gh", "none"):
+        raise ValueError(f"[change].mr_tool must be glab, gh or none, not {mr_tool!r}")
+    change = ChangeConfig(
+        base_branch=ch_raw.get("base_branch", "main"),
+        branch_prefix=ch_raw.get("branch_prefix", "change/"),
+        remote=ch_raw.get("remote", "origin"),
+        mr_tool=mr_tool,
+        state_dir=(
+            Path(ch_raw["state_dir"]).expanduser() if ch_raw.get("state_dir") else None
+        ),
+        local_require_change=bool(ch_raw.get("local_require_change", False)),
+    )
+
+    http_raw = raw.get("http") or {}
+    http = HttpConfig(
+        host=http_raw.get("host", "127.0.0.1"),
+        port=int(http_raw.get("port", 8770)),
+        path=http_raw.get("path", "/mcp"),
+        clients_file=(
+            Path(http_raw["clients_file"]).expanduser()
+            if http_raw.get("clients_file")
+            else None
+        ),
+    )
+
+    return Config(
+        node_red=nr, brokers=brokers, telemetry=telemetry, change=change, http=http
+    )
+
+
+def load_clients(path: Path) -> dict[str, str]:
+    """Read the HTTP clients file and return ``{token: client_name}``.
+
+    Format (TOML, keep it chmod 600)::
+
+        [clients.some-agent]
+        token = "long random string"
+    """
+    if not path.is_file():
+        raise FileNotFoundError(f"HTTP clients file not found: {path}")
+    with path.open("rb") as f:
+        raw = tomllib.load(f)
+    out: dict[str, str] = {}
+    for name, entry in (raw.get("clients") or {}).items():
+        token = (entry or {}).get("token", "")
+        if not isinstance(token, str) or len(token) < 24:
+            raise ValueError(f"client {name!r}: token missing or shorter than 24 chars")
+        if name == "local":
+            raise ValueError("client name 'local' is reserved for the stdio transport")
+        if token in out:
+            raise ValueError(f"client {name!r}: token already used by {out[token]!r}")
+        out[token] = name
+    if not out:
+        raise ValueError(f"No [clients.<name>] entries in {path}")
+    return out

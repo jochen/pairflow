@@ -332,9 +332,14 @@ def test_build_server_tools_retain_parameter_schema(tmp_path: Path):
     tools = asyncio.run(server.list_tools())
     by_name = {t.name: t for t in tools}
 
-    # All 29 tools registered (24 original + nr_list_dangling + nr_search_flows
-    # + nr_set_credentials + nr_list_credentials + nr_delete_credentials).
-    assert len(tools) == 29
+    # All 34 tools registered (24 original + nr_list_dangling + nr_search_flows
+    # + nr_set_credentials + nr_list_credentials + nr_delete_credentials
+    # + change_status/start/submit/finish/abort).
+    assert len(tools) == 34
+
+    # A guarded write tool keeps its schema through write_tool + usage wrap.
+    p = by_name["nr_add_node"].parameters
+    assert {"tab_id", "node_type"} <= set(p["properties"])
 
     # A canonical sync tool: nr_list_tabs(include_info: bool = False)
     p = by_name["nr_list_tabs"].parameters

@@ -16,6 +16,8 @@ The name reads two ways: **pair**-programming between a human and an AI, and **f
 >
 > *Tier 4 — Home Assistant MQTT Discovery:* `ha_discovery_list` (enumerate retained configs across all components), `ha_discovery_validate` (read a specific config and shape-check unique_id, topic-field types, device structure, component-required fields).
 >
+> *Change workflow:* `change_status`, `change_start`, `change_submit`, `change_finish`, `change_abort` — one branch per change, writes only inside your own change, merging stays human, and `pairflow-rescue` puts the live tree back on the base branch at any time. With `pairflow --http` the server is reachable over streamable HTTP with per-client bearer tokens; HTTP clients always work inside a change. See [docs/change-workflow.md](docs/change-workflow.md).
+>
 > See [STORY.md](STORY.md) for the why, [docs/architecture.md](docs/architecture.md) for the design, [docs/prior-art.md](docs/prior-art.md) for positioning, and [docs/naming.md](docs/naming.md) for the name.
 
 ## Planned scope
