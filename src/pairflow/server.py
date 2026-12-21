@@ -69,6 +69,20 @@ Workflow (enforced for remote clients; check change_status first):
 
 If change_status says "blocked", the human reset Node-RED to the base branch
 (pairflow-rescue). Stop changing things and wait for them.
+
+Working style:
+- Edits touching more than one or two nodes: one nr_apply call (atomic,
+  "$ref" ids for new nodes) instead of many single calls.
+- git_commit without paths commits the modified tracked files.
+- Keep tool output small (max_matches / max_snippet_chars on nr_search_flows,
+  code="signatures" or "omit" on nr_get_node) and turns short.
+- Waiting tools (mqtt_sub_collect, mqtt_pub_and_observe, nr_tail_debug,
+  nr_trace_pipeline) block for `seconds`: keep that ≤ 30 s and never poll in a
+  loop for slow events like device pairing — ask the human or wait outside
+  the turn.
+- If pairflow tools seem to be missing or fail: stop and report. Never work
+  around pairflow by editing files, restarting Node-RED, committing or
+  deploying through other channels (shell, ssh, the Node-RED admin API).
 """
 
 
@@ -496,7 +510,10 @@ def build_server(config: Config, auth: Any = None) -> FastMCP:
         y: int | None = None,
         node_id: str | None = None,
     ) -> dict[str, Any]:
-        """Add a new node to a tab. For function nodes, validates JS first."""
+        """Add a new node to a tab. For function nodes, validates JS first.
+
+        Adding several nodes or wiring them up? Use nr_apply (one call, atomic).
+        """
         before = _mtime()
         return _arm(
             flows.add_node(
@@ -568,6 +585,40 @@ def build_server(config: Config, auth: Any = None) -> FastMCP:
         """
         before = _mtime()
         return _arm(flows.unwire(flows_file, src_id=src_id, src_port=src_port, dst_id=dst_id), before)
+
+    @write_tool
+    def nr_apply(ops: list[dict[str, Any]]) -> dict[str, Any]:
+        """Several flow edits in ONE call and ONE atomic write — all or nothing.
+
+        Prefer this over many single nr_add_node / nr_update_node / nr_wire
+        calls whenever a change touches more than one or two nodes: it is
+        faster, keeps your turn short, and a failing op leaves the flows file
+        untouched (the error names the op index).
+
+        Each op is a dict with "op" plus the same arguments as the single tool:
+          {"op": "add", "tab_id", "node_type", "props"?, "x"?, "y"?, "node_id"?, "ref"?}
+          {"op": "update", "node_id", "patch"}
+          {"op": "delete", "node_id", "missing_ok"?}
+          {"op": "wire", "src_id", "src_port"? (default 0), "dst_id"}
+          {"op": "unwire", "src_id", "src_port"? (default 0), "dst_id"}
+
+        An "add" with "ref": "name" binds the new node's id; later ops use
+        "$name" wherever an id is expected — also inside props/patch values
+        such as "wires": [["$name"]] or "links": ["$name"]. Function bodies
+        are syntax-checked like in the single tools.
+
+        Example:
+          [{"op":"add","ref":"fn","tab_id":"t1","node_type":"function",
+            "props":{"name":"map","func":"return msg;"},"x":300,"y":100},
+           {"op":"add","ref":"out","tab_id":"t1","node_type":"mqtt out",
+            "props":{"topic":"x/set","broker":"b1"},"x":500,"y":100},
+           {"op":"wire","src_id":"$fn","dst_id":"$out"},
+           {"op":"wire","src_id":"existing-node","src_port":2,"dst_id":"$fn"}]
+
+        Returns {applied, refs: {name: id}, results: [...]} (compact per op).
+        """
+        before = _mtime()
+        return _arm(flows.apply_ops(flows_file, ops), before)
 
     @tool
     def nr_validate_function(code: str) -> dict[str, Any]:
@@ -655,6 +706,11 @@ def build_server(config: Config, auth: Any = None) -> FastMCP:
         2000); truncated records carry `msg_truncated: true` and the
         original `msg_full_chars` so you can refetch with a higher cap.
         Pass 0 to disable truncation.
+
+        Waiting: this call blocks for `seconds`. Keep it short (≤ 30 s) and
+        don't call it in a loop to wait for slow events (device pairing, a
+        timer minutes away) — that burns the client's turn time. Ask the
+        human, or wait outside the turn.
         """
         return await nr_admin.tail_debug(
             config.node_red.admin_url,
@@ -705,6 +761,11 @@ def build_server(config: Config, auth: Any = None) -> FastMCP:
         `max_payload_chars` caps decoded payloads per message (default
         2000). Truncated records carry `payload_truncated: true` and the
         original `payload_full_chars`. Pass 0 to disable truncation.
+
+        Waiting: this call blocks for `seconds`. Keep it short (≤ 30 s) and
+        don't call it in a loop to wait for slow events (device pairing, a
+        timer minutes away) — that burns the client's turn time. Ask the
+        human, or wait outside the turn.
         """
         return await mqtt.sub_collect(
             config.broker(broker),
@@ -764,6 +825,11 @@ def build_server(config: Config, auth: Any = None) -> FastMCP:
 
         Use this to diagnose "I poke node X, does anything reach topic Y?"
         in one round trip instead of three.
+
+        Waiting: this call blocks for `seconds`. Keep it short (≤ 30 s) and
+        don't call it in a loop to wait for slow events (device pairing, a
+        timer minutes away) — that burns the client's turn time. Ask the
+        human, or wait outside the turn.
         """
         broker_cfg = config.broker(broker) if expect_topic else None
         return await tracing.trace_pipeline(
@@ -804,6 +870,11 @@ def build_server(config: Config, auth: Any = None) -> FastMCP:
         Returns `{published, observed, broker}`. `published` carries
         topic/bytes/qos/retain; `observed` is the list of received messages
         (same shape as `mqtt_sub_collect`).
+
+        Waiting: this call blocks for `seconds`. Keep it short (≤ 30 s) and
+        don't call it in a loop to wait for slow events (device pairing, a
+        timer minutes away) — that burns the client's turn time. Ask the
+        human, or wait outside the turn.
         """
         return await mqtt.pub_and_observe(
             config.broker(broker),
@@ -876,17 +947,24 @@ def build_server(config: Config, auth: Any = None) -> FastMCP:
         paths: list[str] | None = None,
         allow_empty: bool = False,
     ) -> dict[str, Any]:
-        """Stage `paths` (if any) and commit them with `message`.
+        """Commit the current work with `message`.
 
-        If `paths` is omitted, commits whatever is already staged. An empty
-        message is rejected. With `allow_empty=False` (default), a no-op
-        commit raises rather than silently succeeding.
+        `paths` given: stage exactly those, then commit. `paths` omitted: commit
+        what is staged — and if nothing is staged, all modified tracked files
+        (`git add -u`, normally just the flows file) are staged automatically.
+        With `allow_empty=False` (default), a no-op commit raises.
+
+        Commits by remote clients get a `Change-Client: <name>` trailer so the
+        history shows who made them.
         """
+        client = _client()
         return git_ops.commit(
             _project_dir(),
             message=message,
             paths=paths,
             allow_empty=allow_empty,
+            stage_tracked_if_empty=True,
+            trailer=None if client == change.LOCAL_CLIENT else f"Change-Client: {client}",
         )
 
     # ============================================================ #

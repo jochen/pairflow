@@ -66,6 +66,10 @@ def main(argv: list[str] | None = None) -> int:
         port=config.http.port,
         path=config.http.path,
         show_banner=False,
+        # No server-side session state: a restart of this service (e.g. a
+        # pairflow update) does not break connected clients.
+        stateless_http=True,
+        json_response=True,
     )
     return 0
 

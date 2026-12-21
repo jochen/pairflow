@@ -13,7 +13,7 @@ Pairflow enforces them itself instead of relying on the agent's discipline.
   work, not one edit.
 * **Writes only inside your own change.** For workflow clients, the mutating
   tools — `nr_add_node`, `nr_update_node`, `nr_delete_node`, `nr_wire`,
-  `nr_unwire`, `nr_set_credentials`, `nr_delete_credentials`, `nr_deploy`,
+  `nr_unwire`, `nr_apply`, `nr_set_credentials`, `nr_delete_credentials`, `nr_deploy`,
   `git_commit` — are refused unless the caller holds the lock and its branch
   is checked out. Reads, function sandboxing, debug/journal and MQTT tools are
   not restricted.
@@ -30,6 +30,13 @@ Who must follow the rules: every HTTP client (identified by its token), and
 the local stdio client only with `local_require_change = true`. A local client
 that writes while someone else holds a change gets a `change_warning` in the
 result.
+
+## Attribution
+
+`git_commit` by an HTTP client appends a `Change-Client: <name>` trailer, so
+`git log --format='%(trailers:key=Change-Client,valueonly)'` shows which agent
+made a commit even when all commits share the host's git identity. Without
+`paths`, `git_commit` stages the modified tracked files when nothing is staged.
 
 ## Rescue
 
@@ -58,6 +65,9 @@ While blocked, workflow clients can read but not change anything, and
 ```bash
 pairflow --http   # uses [http] and [http].clients_file from the config
 ```
+
+The HTTP server is stateless (no server-side MCP sessions), so restarting it —
+e.g. after updating pairflow — does not break connected clients.
 
 Bind it to the LAN address only. The token is no replacement for network
 security — it identifies the client so the rules above apply to it.

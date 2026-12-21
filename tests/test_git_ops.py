@@ -233,3 +233,40 @@ def test_log_returns_recent_commits(repo: Path):
 def test_log_rejects_zero_count(repo: Path):
     with pytest.raises(ValueError, match="count"):
         git_ops.log(repo, count=0)
+
+
+# --- commit: auto-stage, trailer, readable errors -------------------------- #
+
+
+def test_commit_stages_tracked_when_index_empty(repo: Path):
+    (repo / "README.md").write_text("changed\n")
+    res = git_ops.commit(repo, message="msg", stage_tracked_if_empty=True)
+    assert res["short_sha"]
+    assert _git(repo, "status", "--porcelain").strip() == ""
+
+
+def test_commit_without_autostage_explains(repo: Path):
+    (repo / "README.md").write_text("changed\n")
+    with pytest.raises(RuntimeError, match="nothing is staged"):
+        git_ops.commit(repo, message="line one\n\nlong body " * 5)
+
+
+def test_commit_nothing_to_commit_message(repo: Path):
+    with pytest.raises(RuntimeError, match="no modified tracked files"):
+        git_ops.commit(repo, message="x", stage_tracked_if_empty=True)
+
+
+def test_commit_trailer(repo: Path):
+    (repo / "README.md").write_text("changed\n")
+    git_ops.commit(repo, message="subject\n\nbody", stage_tracked_if_empty=True,
+                   trailer="Change-Client: agent")
+    body = _git(repo, "log", "-1", "--format=%B")
+    assert body.strip().endswith("Change-Client: agent")
+    assert _git(repo, "log", "-1", "--format=%(trailers:key=Change-Client,valueonly)").strip() == "agent"
+
+
+def test_git_error_hides_long_args(repo: Path):
+    with pytest.raises(RuntimeError) as exc:
+        git_ops._git(repo, "checkout", "x" * 100)
+    assert "x" * 100 not in str(exc.value).split(":")[0]
+    assert "<…>" in str(exc.value)
