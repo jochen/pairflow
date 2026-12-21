@@ -261,6 +261,33 @@ def test_finish_after_merge_same_flows_no_restart(env):
     assert not _git(env["live"], "branch", "--list", "change/my-fix").strip()
 
 
+def test_finish_prunes_deleted_remote_branch(env):
+    _start(env)
+    _commit_change(env)
+    change.submit(env["cfg"], env["live"], "agent", "t", "")
+    _merge_on_remote(env)
+    _git(env["remote"], "branch", "-D", "change/my-fix")  # "delete source branch"
+    change.finish(env["cfg"], env["live"], "agent", env["live"] / "flows.json", env["restart"])
+    assert not _git(env["live"], "branch", "-r", "--list", "origin/change/my-fix").strip()
+
+
+def test_submit_glab_requests_source_branch_removal(env, monkeypatch):
+    cfg = ChangeConfig(base_branch="main", state_dir=env["cfg"].state_dir, mr_tool="glab")
+    env["cfg"] = cfg
+    _start(env)
+    _commit_change(env)
+    seen = {}
+
+    def fake_run_tool(project_dir, cmd):
+        seen["cmd"] = cmd
+        return "https://git.example/mr/1\n"
+
+    monkeypatch.setattr(change, "_run_tool", fake_run_tool)
+    res = change.submit(cfg, env["live"], "agent", "title", "")
+    assert "--remove-source-branch" in seen["cmd"]
+    assert res["mr_url"] == "https://git.example/mr/1"
+
+
 def test_finish_restarts_when_merge_changed_flows(env):
     _start(env)
     _commit_change(env)
