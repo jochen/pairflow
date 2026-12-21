@@ -328,7 +328,7 @@ def submit(
                 cmd = [
                     "glab", "mr", "create", "--source-branch", branch,
                     "--target-branch", state["base"], "--title", title,
-                    "--description", body, "--yes",
+                    "--description", body, "--remove-source-branch", "--yes",
                 ]
             else:
                 cmd = [
@@ -388,7 +388,9 @@ def finish(
         branch = state["branch"]
         if _dirty_tracked(project_dir):
             raise ChangeError("Uncommitted changes on the branch; commit or abort.")
-        _git(project_dir, "fetch", "--quiet", cfg.remote, cfg.base_branch)
+        # --prune: the merge usually deleted the source branch on the remote;
+        # drop its stale remote-tracking ref too.
+        _git(project_dir, "fetch", "--quiet", "--prune", cfg.remote)
         if not _is_merged(cfg, project_dir, branch):
             raise ChangeError(
                 f"{branch!r} is not merged into {cfg.remote}/{cfg.base_branch} yet. "

@@ -1020,7 +1020,8 @@ def build_server(config: Config, auth: Any = None) -> FastMCP:
     @tool
     def change_submit(title: str, description: str = "") -> dict[str, Any]:
         """Push the change branch and open a merge/pull request into the base
-        branch (once; later calls just push new commits).
+        branch (once; later calls just push new commits). With glab the
+        request is set to delete the source branch on merge.
 
         Everything must be committed (git_commit) first. There is no merge
         tool: the human reviews and merges, then you call change_finish.
