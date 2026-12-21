@@ -66,3 +66,31 @@ port = 1883
 # [telemetry]
 # usage_log      = true
 # usage_log_path = "/home/pi/.local/state/pairflow/usage.jsonl"   # optional; defaults to $XDG_STATE_HOME/pairflow/usage.jsonl
+
+
+# Optional: branch-per-change workflow (tools change_status / change_start /
+# change_submit / change_finish / change_abort, CLI pairflow-rescue).
+# Remote (HTTP) clients always have to work inside a change; see
+# docs/change-workflow.md.
+#
+# [change]
+# base_branch          = "main"      # the branch Node-RED normally runs from
+# branch_prefix        = "change/"   # change branches: change/<name>
+# remote               = "origin"
+# mr_tool              = "none"      # glab | gh | none — how change_submit opens the request
+# local_require_change = false       # true: the stdio client must use changes too
+# state_dir            = "/home/pi/.local/state/pairflow"   # lock + credential snapshot
+
+
+# Optional: serve over streamable HTTP (`pairflow --http`) for agents that
+# can't spawn a local stdio process. Every request needs a bearer token.
+#
+# [http]
+# host         = "192.168.1.10"   # bind address; keep it on your LAN
+# port         = 8770
+# path         = "/mcp"
+# clients_file = "/home/pi/.config/pairflow/clients.toml"   # chmod 600
+#
+# clients.toml:
+#   [clients.some-agent]
+#   token = "<at least 24 random characters>"

@@ -19,18 +19,23 @@ Tier 3 (git workflow inside the Node-RED project directory):
 
 Tier 4 (Home Assistant MQTT Discovery helpers):
   ha_discovery_list, ha_discovery_validate
+
+Change workflow (see pairflow.change):
+  change_status, change_start, change_submit, change_finish, change_abort
+  Mutating tools (flow edits, credential edits, nr_deploy, git_commit) are
+  guarded: workflow clients may only use them inside their own active change.
 """
 
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_access_token
 
 from . import (
-    credentials as _credentials,
-)
-from . import (
+    change,
     flows,
     function_runner,
     git_ops,
@@ -42,12 +47,33 @@ from . import (
     validate,
     writer,
 )
+from . import (
+    credentials as _credentials,
+)
 from .config import Config
 from .usage_log import UsageLogger
 
+_INSTRUCTIONS = """\
+Pairflow edits a live Node-RED instance: the checked-out branch of the project
+directory is the running system.
 
-def build_server(config: Config) -> FastMCP:
-    mcp = FastMCP(name="pairflow")
+Workflow (enforced for remote clients; check change_status first):
+1. change_start(name, description) once per change — one feature or fix, not
+   one edit. It creates a branch off the base branch and takes the lock.
+2. Edit with nr_* tools, nr_deploy to make it live, verify (nr_tail_debug,
+   nr_journal, mqtt_*), git_commit in sensible steps.
+3. change_submit(title, description) pushes and opens the merge request.
+   You cannot merge; the human does. Then call change_finish.
+4. If it cannot be completed, or broke something you can't fix quickly:
+   change_abort(reason). The work stays on the branch.
+
+If change_status says "blocked", the human reset Node-RED to the base branch
+(pairflow-rescue). Stop changing things and wait for them.
+"""
+
+
+def build_server(config: Config, auth: Any = None) -> FastMCP:
+    mcp = FastMCP(name="pairflow", instructions=_INSTRUCTIONS, auth=auth)
     flows_file = config.node_red.flows_file
 
     # Per-call usage logger; no-op when telemetry.usage_log is false.
@@ -57,6 +83,38 @@ def build_server(config: Config) -> FastMCP:
 
     def tool(fn):
         return mcp.tool(usage.wrap(fn))
+
+    # ---- change workflow guard ------------------------------------------ #
+
+    def _client() -> str:
+        """Identity of the caller: the HTTP token's client, or 'local' (stdio)."""
+        try:
+            tok = get_access_token()
+        except Exception:  # noqa: BLE001 — no request context (stdio, tests)
+            tok = None
+        return tok.client_id if tok is not None else change.LOCAL_CLIENT
+
+    def _require_change(client: str) -> bool:
+        return client != change.LOCAL_CLIENT or config.change.local_require_change
+
+    def write_tool(fn):
+        """Register a mutating tool behind the change-workflow guard."""
+
+        @functools.wraps(fn)
+        def guarded(*args, **kwargs):
+            client = _client()
+            warning = change.check_write(
+                config.change,
+                config.node_red.project_dir,
+                client,
+                _require_change(client),
+            )
+            result = fn(*args, **kwargs)
+            if warning and isinstance(result, dict):
+                result.setdefault("change_warning", warning)
+            return result
+
+        return tool(guarded)
 
     # ---- early editor-warning arming ------------------------------------ #
 
@@ -304,7 +362,7 @@ def build_server(config: Config) -> FastMCP:
     # counter is not involved.  A deploy (full restart) is always required for
     # the runtime to pick up the new credential.
 
-    @tool
+    @write_tool
     def nr_set_credentials(
         node_id: str,
         credentials: dict[str, Any],
@@ -390,7 +448,7 @@ def build_server(config: Config) -> FastMCP:
         secret = _credentials.resolve_secret(user_dir)
         return _credentials.list_node_credentials(cred_file, secret)
 
-    @tool
+    @write_tool
     def nr_delete_credentials(
         node_id: str,
         missing_ok: bool = False,
@@ -429,7 +487,7 @@ def build_server(config: Config) -> FastMCP:
 
     # ---- write ---------------------------------------------------------- #
 
-    @tool
+    @write_tool
     def nr_add_node(
         tab_id: str,
         node_type: str,
@@ -453,7 +511,7 @@ def build_server(config: Config) -> FastMCP:
             before,
         )
 
-    @tool
+    @write_tool
     def nr_update_node(
         node_id: str,
         patch: dict[str, Any],
@@ -473,7 +531,7 @@ def build_server(config: Config) -> FastMCP:
         before = _mtime()
         return _arm(flows.update_node(flows_file, node_id, patch, verbose=verbose), before)
 
-    @tool
+    @write_tool
     def nr_delete_node(node_id: str, missing_ok: bool = False) -> dict[str, Any]:
         """Delete a node and clean up wire/link references in other nodes.
 
@@ -484,7 +542,7 @@ def build_server(config: Config) -> FastMCP:
         before = _mtime()
         return _arm(flows.delete_node(flows_file, node_id, missing_ok=missing_ok), before)
 
-    @tool
+    @write_tool
     def nr_wire(src_id: str, src_port: int, dst_id: str) -> dict[str, Any]:
         """Connect `src_id` to `dst_id`. Idempotent.
 
@@ -501,7 +559,7 @@ def build_server(config: Config) -> FastMCP:
         before = _mtime()
         return _arm(flows.wire(flows_file, src_id=src_id, src_port=src_port, dst_id=dst_id), before)
 
-    @tool
+    @write_tool
     def nr_unwire(src_id: str, src_port: int, dst_id: str) -> dict[str, Any]:
         """Disconnect `src_id` from `dst_id`. Symmetric to `nr_wire`.
 
@@ -553,7 +611,7 @@ def build_server(config: Config) -> FastMCP:
     # Tier 2 — verification                                          #
     # ============================================================ #
 
-    @tool
+    @write_tool
     def nr_deploy(wait_timeout: float = 30.0) -> dict[str, Any]:
         """Restart the Node-RED systemd service so disk-based flow changes go live.
 
@@ -812,7 +870,7 @@ def build_server(config: Config) -> FastMCP:
         """Recent commits in the project repo as structured records."""
         return {"commits": git_ops.log(_project_dir(), count=count)}
 
-    @tool
+    @write_tool
     def git_commit(
         message: str,
         paths: list[str] | None = None,
@@ -829,6 +887,99 @@ def build_server(config: Config) -> FastMCP:
             message=message,
             paths=paths,
             allow_empty=allow_empty,
+        )
+
+    # ============================================================ #
+    # Change workflow                                                #
+    # ============================================================ #
+
+    def _restart() -> dict[str, Any]:
+        result = service.restart(
+            config.node_red.service,
+            admin_url=config.node_red.admin_url,
+            wait_timeout=30.0,
+        )
+        armed["value"] = False
+        return result
+
+    @tool
+    def change_status() -> dict[str, Any]:
+        """Who holds the active change (if any), which branch is checked out,
+        and whether the tracked tree is dirty. Also tells you who you are.
+
+        `state.status` is `free`, `active` or `blocked` (the human ran a rescue
+        and reset Node-RED to the base branch; nothing can be changed until
+        they release it).
+        """
+        result = change.status(config.change, _project_dir())
+        client = _client()
+        result["you"] = client
+        result["you_must_use_changes"] = _require_change(client)
+        return result
+
+    @tool
+    def change_start(name: str, description: str) -> dict[str, Any]:
+        """Begin one change: create branch `<prefix><name>` off the up-to-date
+        base branch, check it out and take the change lock.
+
+        One change = one coherent piece of work (a feature or fix), not one
+        edit. All flow edits, deploys and commits for it happen on this branch;
+        Node-RED runs from it while it is checked out. Requires a clean tree on
+        the base branch and no other active change.
+
+        `description`: what the change is for and why — goes into the lock
+        and, by default, the merge request.
+        """
+        return change.start(
+            config.change,
+            _project_dir(),
+            _client(),
+            name,
+            description,
+            credentials_file=config.node_red.effective_credentials_file,
+        )
+
+    @tool
+    def change_submit(title: str, description: str = "") -> dict[str, Any]:
+        """Push the change branch and open a merge/pull request into the base
+        branch (once; later calls just push new commits).
+
+        Everything must be committed (git_commit) first. There is no merge
+        tool: the human reviews and merges, then you call change_finish.
+        """
+        return change.submit(config.change, _project_dir(), _client(), title, description)
+
+    @tool
+    def change_finish() -> dict[str, Any]:
+        """After the human merged: check out the updated base branch, release
+        the lock, and restart Node-RED if the merge result differs from the
+        branch that was running. Refused while the branch is not merged.
+        """
+        return change.finish(
+            config.change, _project_dir(), _client(), flows_file, _restart
+        )
+
+    @tool
+    def change_abort(reason: str) -> dict[str, Any]:
+        """Give up the change: keep the work as a commit on the branch, check
+        out the base branch, restore credentials to their pre-change state,
+        restart Node-RED and release the lock.
+
+        Use when the change cannot be completed or broke something you can't
+        fix quickly. The branch stays so the work can be inspected.
+        """
+        client = _client()
+        state = change.read_state(config.change)
+        if not state or state.get("status") != "active" or state.get("client") != client:
+            raise change.ChangeError("You hold no active change to abort.")
+        return change.rescue(
+            config.change,
+            _project_dir(),
+            config.node_red.effective_credentials_file,
+            _restart,
+            by=client,
+            reason=f"abort: {reason}",
+            block=False,
         )
 
     # ============================================================ #

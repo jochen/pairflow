@@ -30,6 +30,7 @@ dev = [
 [project.scripts]
 pairflow = "pairflow.__main__:main"
 pairflow-doctor = "pairflow.doctor:main"
+pairflow-rescue = "pairflow.rescue:main"
 
 [build-system]
 requires = ["hatchling"]
