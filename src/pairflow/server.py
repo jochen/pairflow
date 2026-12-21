@@ -53,9 +53,27 @@ from . import (
 from .config import Config
 from .usage_log import UsageLogger
 
+_INSTRUCTIONS = """\
+Pairflow edits a live Node-RED instance: the checked-out branch of the project
+directory is the running system.
+
+Workflow (enforced for remote clients; check change_status first):
+1. change_start(name, description) once per change — one feature or fix, not
+   one edit. It creates a branch off the base branch and takes the lock.
+2. Edit with nr_* tools, nr_deploy to make it live, verify (nr_tail_debug,
+   nr_journal, mqtt_*), git_commit in sensible steps.
+3. change_submit(title, description) pushes and opens the merge request.
+   You cannot merge; the human does. Then call change_finish.
+4. If it cannot be completed, or broke something you can't fix quickly:
+   change_abort(reason). The work stays on the branch.
+
+If change_status says "blocked", the human reset Node-RED to the base branch
+(pairflow-rescue). Stop changing things and wait for them.
+"""
+
 
 def build_server(config: Config, auth: Any = None) -> FastMCP:
-    mcp = FastMCP(name="pairflow", auth=auth)
+    mcp = FastMCP(name="pairflow", instructions=_INSTRUCTIONS, auth=auth)
     flows_file = config.node_red.flows_file
 
     # Per-call usage logger; no-op when telemetry.usage_log is false.
