@@ -576,8 +576,8 @@ def _find_index(data: list[dict[str, Any]], node_id: str) -> int:
     raise KeyError(f"No node with id {node_id!r}")
 
 
-def add_node(
-    flows_file: Path,
+def _op_add(
+    data: list[dict[str, Any]],
     tab_id: str,
     node_type: str,
     props: dict[str, Any] | None = None,
@@ -585,17 +585,6 @@ def add_node(
     y: int | None = None,
     node_id: str | None = None,
 ) -> dict[str, Any]:
-    """Add a new node to `tab_id`.
-
-    `props` is merged into the node after the required fields are set, so it
-    can override defaults if you really mean to.
-
-    For function nodes, the `func` body (if supplied in `props`) is
-    JS-syntax-checked before the write.
-    """
-    mtime = current_mtime(flows_file)
-    data = _read(flows_file)
-
     if not any(n.get("id") == tab_id and n.get("type") == "tab" for n in data):
         raise ValueError(f"No tab with id {tab_id!r}")
 
@@ -625,8 +614,60 @@ def add_node(
     _maybe_validate_function(new_node)
 
     data.append(new_node)
+    return new_node
+
+
+def add_node(
+    flows_file: Path,
+    tab_id: str,
+    node_type: str,
+    props: dict[str, Any] | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    node_id: str | None = None,
+) -> dict[str, Any]:
+    """Add a new node to `tab_id`.
+
+    `props` is merged into the node after the required fields are set, so it
+    can override defaults if you really mean to.
+
+    For function nodes, the `func` body (if supplied in `props`) is
+    JS-syntax-checked before the write.
+    """
+    mtime = current_mtime(flows_file)
+    data = _read(flows_file)
+    new_node = _op_add(data, tab_id, node_type, props, x, y, node_id)
     atomic_write(flows_file, data, expected_mtime=mtime)
     return new_node
+
+
+def _op_update(
+    data: list[dict[str, Any]],
+    node_id: str,
+    patch: dict[str, Any],
+    verbose: bool = True,
+) -> dict[str, Any]:
+    idx = _find_index(data, node_id)
+
+    candidate = dict(data[idx])
+    candidate.update(patch)
+    # id / type / z are not patchable through this path — preserve them.
+    candidate["id"] = data[idx]["id"]
+    candidate["type"] = data[idx]["type"]
+    if "z" in data[idx]:
+        candidate["z"] = data[idx]["z"]
+
+    _maybe_validate_function(candidate)
+
+    data[idx] = candidate
+
+    if not verbose:
+        return {"ok": True, "node_id": node_id, "applied_keys": list(patch.keys())}
+
+    result: dict[str, Any] = dict(candidate)
+    if candidate.get("type", "").startswith("debug") and "active" in patch:
+        result["hint"] = "Toggling debug 'active' takes effect only after nr_deploy."
+    return result
 
 
 def update_node(
@@ -650,46 +691,16 @@ def update_node(
     """
     mtime = current_mtime(flows_file)
     data = _read(flows_file)
-    idx = _find_index(data, node_id)
-
-    candidate = dict(data[idx])
-    candidate.update(patch)
-    # id / type / z are not patchable through this path — preserve them.
-    candidate["id"] = data[idx]["id"]
-    candidate["type"] = data[idx]["type"]
-    if "z" in data[idx]:
-        candidate["z"] = data[idx]["z"]
-
-    _maybe_validate_function(candidate)
-
-    data[idx] = candidate
+    result = _op_update(data, node_id, patch, verbose)
     atomic_write(flows_file, data, expected_mtime=mtime)
-
-    if not verbose:
-        return {"ok": True, "node_id": node_id, "applied_keys": list(patch.keys())}
-
-    result: dict[str, Any] = dict(candidate)
-    if candidate.get("type", "").startswith("debug") and "active" in patch:
-        result["hint"] = "Toggling debug 'active' takes effect only after nr_deploy."
     return result
 
 
-def delete_node(
-    flows_file: Path,
+def _op_delete(
+    data: list[dict[str, Any]],
     node_id: str,
     missing_ok: bool = False,
 ) -> dict[str, Any]:
-    """Delete the node with `node_id` and clean up references in other nodes.
-
-    Returns a summary: the deleted node, plus the count of wire/link references
-    that were removed elsewhere.
-
-    With `missing_ok=True`, a non-existent id returns
-    `{deleted: None, references_removed: 0, found: False}` instead of raising
-    `KeyError` — useful for cleanup loops over stale id lists.
-    """
-    mtime = current_mtime(flows_file)
-    data = _read(flows_file)
     try:
         idx = _find_index(data, node_id)
     except KeyError:
@@ -712,9 +723,60 @@ def delete_node(
             if isinstance(links, list) and node_id in links:
                 n["links"] = [d for d in links if d != node_id]
                 removed_refs += 1
-
-    atomic_write(flows_file, data, expected_mtime=mtime)
     return {"deleted": deleted, "references_removed": removed_refs}
+
+
+def delete_node(
+    flows_file: Path,
+    node_id: str,
+    missing_ok: bool = False,
+) -> dict[str, Any]:
+    """Delete the node with `node_id` and clean up references in other nodes.
+
+    Returns a summary: the deleted node, plus the count of wire/link references
+    that were removed elsewhere.
+
+    With `missing_ok=True`, a non-existent id returns
+    `{deleted: None, references_removed: 0, found: False}` instead of raising
+    `KeyError` — useful for cleanup loops over stale id lists.
+    """
+    mtime = current_mtime(flows_file)
+    data = _read(flows_file)
+    result = _op_delete(data, node_id, missing_ok)
+    if result.get("found") is not False:
+        atomic_write(flows_file, data, expected_mtime=mtime)
+    return result
+
+
+def _op_wire(
+    data: list[dict[str, Any]],
+    src_id: str,
+    src_port: int,
+    dst_id: str,
+) -> dict[str, Any]:
+    src = data[_find_index(data, src_id)]
+    dst = data[_find_index(data, dst_id)]
+
+    if _is_link_node(src) or _is_link_node(dst):
+        _require_link_pair(src, dst)
+        added = _add_link_ref(src, dst_id) | _add_link_ref(dst, src_id)
+        return {"src": src_id, "dst": dst_id, "added": added, "kind": "link"}
+
+    wires = src.setdefault("wires", [])
+    while len(wires) <= src_port:
+        wires.append([])
+
+    added = False
+    if dst_id not in wires[src_port]:
+        wires[src_port].append(dst_id)
+        added = True
+    return {
+        "src": src_id,
+        "src_port": src_port,
+        "dst": dst_id,
+        "added": added,
+        "kind": "wire",
+    }
 
 
 def wire(
@@ -739,35 +801,36 @@ def wire(
     """
     mtime = current_mtime(flows_file)
     data = _read(flows_file)
+    result = _op_wire(data, src_id, src_port, dst_id)
+    if result["added"]:
+        atomic_write(flows_file, data, expected_mtime=mtime)
+    return result
 
-    src_idx = _find_index(data, src_id)
-    dst_idx = _find_index(data, dst_id)
-    src = data[src_idx]
-    dst = data[dst_idx]
+
+def _op_unwire(
+    data: list[dict[str, Any]],
+    src_id: str,
+    src_port: int,
+    dst_id: str,
+) -> dict[str, Any]:
+    src = data[_find_index(data, src_id)]
+    dst = data[_find_index(data, dst_id)]
 
     if _is_link_node(src) or _is_link_node(dst):
         _require_link_pair(src, dst)
-        added = _add_link_ref(src, dst_id) | _add_link_ref(dst, src_id)
-        if added:
-            atomic_write(flows_file, data, expected_mtime=mtime)
-        return {"src": src_id, "dst": dst_id, "added": added, "kind": "link"}
+        removed = _remove_link_ref(src, dst_id) | _remove_link_ref(dst, src_id)
+        return {"src": src_id, "dst": dst_id, "removed": removed, "kind": "link"}
 
-    wires = src.setdefault("wires", [])
-    while len(wires) <= src_port:
-        wires.append([])
-
-    added = False
-    if dst_id not in wires[src_port]:
-        wires[src_port].append(dst_id)
-        added = True
-
-    if added:
-        atomic_write(flows_file, data, expected_mtime=mtime)
+    wires = src.get("wires") or []
+    removed = False
+    if src_port < len(wires) and dst_id in wires[src_port]:
+        wires[src_port] = [d for d in wires[src_port] if d != dst_id]
+        removed = True
     return {
         "src": src_id,
         "src_port": src_port,
         "dst": dst_id,
-        "added": added,
+        "removed": removed,
         "kind": "wire",
     }
 
@@ -786,34 +849,94 @@ def unwire(
     """
     mtime = current_mtime(flows_file)
     data = _read(flows_file)
-
-    src_idx = _find_index(data, src_id)
-    dst_idx = _find_index(data, dst_id)
-    src = data[src_idx]
-    dst = data[dst_idx]
-
-    if _is_link_node(src) or _is_link_node(dst):
-        _require_link_pair(src, dst)
-        removed = _remove_link_ref(src, dst_id) | _remove_link_ref(dst, src_id)
-        if removed:
-            atomic_write(flows_file, data, expected_mtime=mtime)
-        return {"src": src_id, "dst": dst_id, "removed": removed, "kind": "link"}
-
-    wires = src.get("wires") or []
-    removed = False
-    if src_port < len(wires) and dst_id in wires[src_port]:
-        wires[src_port] = [d for d in wires[src_port] if d != dst_id]
-        removed = True
-
-    if removed:
+    result = _op_unwire(data, src_id, src_port, dst_id)
+    if result["removed"]:
         atomic_write(flows_file, data, expected_mtime=mtime)
-    return {
-        "src": src_id,
-        "src_port": src_port,
-        "dst": dst_id,
-        "removed": removed,
-        "kind": "wire",
-    }
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Batch                                                                        #
+# --------------------------------------------------------------------------- #
+
+_OPS: dict[str, tuple[Any, set[str], set[str]]] = {
+    # op: (function, required args, optional args)
+    "add": (_op_add, {"tab_id", "node_type"}, {"props", "x", "y", "node_id", "ref"}),
+    "update": (_op_update, {"node_id", "patch"}, set()),
+    "delete": (_op_delete, {"node_id"}, {"missing_ok"}),
+    "wire": (_op_wire, {"src_id", "dst_id"}, {"src_port"}),
+    "unwire": (_op_unwire, {"src_id", "dst_id"}, {"src_port"}),
+}
+_ID_FIELDS = ("node_id", "src_id", "dst_id", "tab_id")
+
+
+def _resolve(value: Any, refs: dict[str, str]) -> Any:
+    """Replace "$name" strings (recursively) by the id bound to `name`."""
+    if isinstance(value, str) and value.startswith("$") and value[1:] in refs:
+        return refs[value[1:]]
+    if isinstance(value, list):
+        return [_resolve(v, refs) for v in value]
+    if isinstance(value, dict):
+        return {k: _resolve(v, refs) for k, v in value.items()}
+    return value
+
+
+def apply_ops(flows_file: Path, ops: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run several edits as ONE atomic write: all succeed or nothing changes.
+
+    Each op is ``{"op": "add"|"update"|"delete"|"wire"|"unwire", ...args}``
+    with the same arguments as the single tools. An ``add`` may carry
+    ``"ref": "name"``; later ops can then use ``"$name"`` wherever a node id is
+    expected (``node_id``, ``src_id``, ``dst_id``, and inside ``props`` /
+    ``patch`` values such as ``wires`` or ``links``).
+    """
+    if not ops:
+        raise ValueError("ops must not be empty")
+    mtime = current_mtime(flows_file)
+    data = _read(flows_file)
+    refs: dict[str, str] = {}
+    results: list[dict[str, Any]] = []
+
+    for i, raw in enumerate(ops):
+        try:
+            if not isinstance(raw, dict) or "op" not in raw:
+                raise ValueError('each op needs an "op" key')
+            name = raw["op"]
+            if name not in _OPS:
+                raise ValueError(f"unknown op {name!r}; use one of {sorted(_OPS)}")
+            fn, required, optional = _OPS[name]
+            args = {k: v for k, v in raw.items() if k != "op"}
+            missing = required - set(args)
+            unknown = set(args) - required - optional
+            if missing or unknown:
+                raise ValueError(
+                    f"missing {sorted(missing)} / unknown {sorted(unknown)} arguments"
+                )
+            ref = args.pop("ref", None)
+            args = _resolve(args, refs)
+            if name in ("wire", "unwire"):
+                args.setdefault("src_port", 0)
+            if name == "update":
+                args["verbose"] = False
+            res = fn(data, **args)
+            if ref:
+                if ref in refs:
+                    raise ValueError(f"ref {ref!r} used twice")
+                refs[ref] = res["id"]
+            if name == "add":
+                res = {"id": res["id"], "type": res["type"], "z": res["z"]}
+            elif name == "delete" and res.get("deleted"):
+                res = {"deleted": res["deleted"]["id"],
+                       "references_removed": res["references_removed"]}
+            results.append({"op": name, **res})
+        except (KeyError, ValueError, TypeError) as exc:
+            raise ValueError(
+                f"op #{i} ({raw.get('op') if isinstance(raw, dict) else raw!r}) failed, "
+                f"nothing was written: {exc}"
+            ) from exc
+
+    atomic_write(flows_file, data, expected_mtime=mtime)
+    return {"applied": len(results), "refs": refs, "results": results}
 
 
 def _is_link_node(node: dict[str, Any]) -> bool:

@@ -25,13 +25,21 @@ def _require_repo(project_dir: Path) -> None:
         raise ValueError(f"Not a git repository: {project_dir}")
 
 
+def _short(arg: str) -> str:
+    """Keep error messages readable: long/multi-line args (commit messages)."""
+    if "\n" in arg or len(arg) > 60:
+        return "<…>"
+    return arg
+
+
 def _git(project_dir: Path, *args: str, timeout: float = 30.0) -> str:
     _require_repo(project_dir)
     cmd = ["git", "-C", str(project_dir), *args]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"git {' '.join(args)} failed (exit {proc.returncode}): {err}")
+        shown = " ".join(_short(a) for a in args)
+        raise RuntimeError(f"git {shown} failed (exit {proc.returncode}): {err}")
     return proc.stdout
 
 
@@ -150,18 +158,37 @@ def commit(
     message: str,
     paths: list[str] | None = None,
     allow_empty: bool = False,
+    stage_tracked_if_empty: bool = False,
+    trailer: str | None = None,
 ) -> dict[str, Any]:
     """Stage the given ``paths`` (if any) and commit with ``message``.
 
     If ``paths`` is None or empty, whatever is already staged is committed —
-    matching plain ``git commit -m``. ``allow_empty`` is off by default so
-    a no-op commit raises rather than silently succeeding.
+    matching plain ``git commit -m``. With ``stage_tracked_if_empty`` and an
+    empty index, all modified tracked files are staged first (``git add -u``).
+    ``trailer`` (e.g. ``"Change-Client: x"``) is appended as a git trailer.
+    ``allow_empty`` is off by default so a no-op commit raises rather than
+    silently succeeding.
     """
     if not message or not message.strip():
         raise ValueError("commit message must not be empty")
 
     if paths:
         _git(project_dir, "add", "--", *paths)
+    elif stage_tracked_if_empty and not _git(
+        project_dir, "diff", "--cached", "--name-only"
+    ).strip():
+        _git(project_dir, "add", "-u")
+
+    if trailer:
+        message = message.rstrip() + "\n\n" + trailer
+
+    if not allow_empty and not _git(project_dir, "diff", "--cached", "--name-only").strip():
+        raise RuntimeError(
+            "nothing to commit: no staged changes and no modified tracked files"
+            if stage_tracked_if_empty or paths
+            else "nothing to commit: nothing is staged (pass paths, or stage first)"
+        )
 
     args = ["commit", "-m", message]
     if allow_empty:

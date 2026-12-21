@@ -341,3 +341,80 @@ def test_unwire_link_pair_cleans_orphan_backref(fw: Path):
 def test_unwire_type_mismatch_rejected(fw: Path):
     with pytest.raises(ValueError, match="Link wiring requires"):
         flows.unwire(fw, "lo", 0, "dbg")
+
+
+# ---- apply_ops (batch) ---------------------------------------------------- #
+
+
+def _ids(fw: Path) -> dict:
+    return {n["id"]: n for n in json.loads(fw.read_text())}
+
+
+def test_apply_ops_refs_and_wiring(fw: Path):
+    res = flows.apply_ops(fw, [
+        {"op": "add", "ref": "f2", "tab_id": "tab1", "node_type": "function",
+         "props": {"name": "map", "func": "return msg;"}},
+        {"op": "add", "ref": "d2", "tab_id": "tab1", "node_type": "debug",
+         "props": {"wires": []}},
+        {"op": "wire", "src_id": "$f2", "dst_id": "$d2"},
+        {"op": "wire", "src_id": "inj", "dst_id": "$f2"},
+        {"op": "update", "node_id": "dbg", "patch": {"name": "renamed"}},
+    ])
+    assert res["applied"] == 5
+    f2, d2 = res["refs"]["f2"], res["refs"]["d2"]
+    nodes = _ids(fw)
+    assert nodes[f2]["wires"] == [[d2]]
+    assert nodes["inj"]["wires"] == [["fn", f2]]
+    assert nodes["dbg"]["name"] == "renamed"
+
+
+def test_apply_ops_ref_inside_props(fw: Path):
+    res = flows.apply_ops(fw, [
+        {"op": "add", "ref": "d", "tab_id": "tab1", "node_type": "debug"},
+        {"op": "add", "tab_id": "tab1", "node_type": "change",
+         "props": {"wires": [["$d"]]}, "node_id": "chg"},
+    ])
+    assert _ids(fw)["chg"]["wires"] == [[res["refs"]["d"]]]
+
+
+def test_apply_ops_all_or_nothing(fw: Path):
+    before = fw.read_text()
+    with pytest.raises(ValueError, match=r"op #1 .*nothing was written"):
+        flows.apply_ops(fw, [
+            {"op": "add", "tab_id": "tab1", "node_type": "debug", "node_id": "new"},
+            {"op": "wire", "src_id": "new", "dst_id": "does-not-exist"},
+        ])
+    assert fw.read_text() == before
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not on PATH")
+def test_apply_ops_validates_function(fw: Path):
+    before = fw.read_text()
+    with pytest.raises(ValueError, match="op #0"):
+        flows.apply_ops(fw, [{"op": "update", "node_id": "fn", "patch": {"func": "return {"}}])
+    assert fw.read_text() == before
+
+
+def test_apply_ops_rejects_bad_ops(fw: Path):
+    with pytest.raises(ValueError, match="unknown op"):
+        flows.apply_ops(fw, [{"op": "explode"}])
+    with pytest.raises(ValueError, match="missing"):
+        flows.apply_ops(fw, [{"op": "wire", "src_id": "inj"}])
+    with pytest.raises(ValueError, match="unknown"):
+        flows.apply_ops(fw, [{"op": "delete", "node_id": "dbg", "bogus": 1}])
+    with pytest.raises(ValueError, match="empty"):
+        flows.apply_ops(fw, [])
+
+
+def test_apply_ops_delete_and_unwire(fw: Path):
+    res = flows.apply_ops(fw, [
+        {"op": "unwire", "src_id": "inj", "dst_id": "fn"},
+        {"op": "delete", "node_id": "dbg"},
+        {"op": "unwire", "src_id": "lo", "dst_id": "li"},
+    ])
+    nodes = _ids(fw)
+    assert "dbg" not in nodes
+    assert nodes["inj"]["wires"] == [[]]
+    assert nodes["fn"]["wires"] == [[]]
+    assert nodes["lo"]["links"] == [] and nodes["li"]["links"] == []
+    assert res["results"][1] == {"op": "delete", "deleted": "dbg", "references_removed": 1}
