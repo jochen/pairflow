@@ -423,3 +423,21 @@ def test_wrap_credentials_arg_never_logged(tmp_path: Path):
     assert rec["args"]["credentials"]["_redacted"] is True
     assert "password" in rec["args"]["credentials"]["_keys"]
     assert rec["args"]["node_id"] == "node1"
+
+
+def test_restart_hint_in_instructions_and_nr_deploy(tmp_path: Path):
+    """Remote agents must learn that a Node-RED restart never drops pairflow."""
+    import asyncio
+
+    from pairflow.config import BrokerConfig, Config, NodeRedConfig
+    from pairflow.server import build_server
+
+    cfg = Config(
+        node_red=NodeRedConfig(flows_file=tmp_path / "flows.json"),
+        brokers={"default": BrokerConfig(host="localhost")},
+        telemetry=TelemetryConfig(usage_log=False, usage_log_path=tmp_path / "u.jsonl"),
+    )
+    server = build_server(cfg)
+    assert "never disconnects you" in server.instructions
+    tools = {t.name: t for t in asyncio.run(server.list_tools())}
+    assert "pairflow is a separate process" in tools["nr_deploy"].description
