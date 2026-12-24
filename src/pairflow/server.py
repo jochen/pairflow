@@ -83,6 +83,10 @@ Working style:
 - If pairflow tools seem to be missing or fail: stop and report. Never work
   around pairflow by editing files, restarting Node-RED, committing or
   deploying through other channels (shell, ssh, the Node-RED admin API).
+- A Node-RED restart (nr_deploy) never disconnects you: pairflow is a
+  separate process and keeps running. Tools that vanish mid-turn are a
+  client-side problem: end the turn and continue in the next one. Do not fall
+  back to raw HTTP/JSON-RPC calls.
 """
 
 
@@ -670,6 +674,11 @@ def build_server(config: Config, auth: Any = None) -> FastMCP:
         in which case `ready` is false in the result). Requires a passwordless
         sudoers entry for `systemctl restart <service>`; see the error message
         for the exact line if the call fails on permissions.
+
+        Only Node-RED restarts. pairflow is a separate process: your MCP
+        connection and its tools stay available across the restart. If tools
+        seem to disappear afterwards, that is your client, not this restart:
+        end the turn and continue in the next one.
         """
         result = service.restart(
             config.node_red.service,
